@@ -1,0 +1,333 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Conquest Avatar</title>
+    <style>
+      :root { color-scheme: light dark; }
+      body {
+        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        max-width: 760px;
+        margin: 32px auto;
+        padding: 0 16px;
+      }
+      h1 { margin-bottom: 4px; }
+      .sub { color: #666; font-size: 14px; margin-bottom: 20px; }
+      video {
+        width: 100%;
+        max-width: 720px;
+        aspect-ratio: 16 / 9;
+        background: #111;
+        border-radius: 10px;
+        display: block;
+      }
+      .controls { margin-top: 16px; display: flex; gap: 8px; align-items: center; }
+      button {
+        padding: 10px 18px;
+        font-size: 15px;
+        border: 1px solid #888;
+        background: #fff;
+        border-radius: 8px;
+        cursor: pointer;
+      }
+      button:disabled { opacity: 0.5; cursor: not-allowed; }
+      button.primary { background: #2563eb; color: white; border-color: #2563eb; }
+      #status { font-size: 13px; color: #555; margin-left: auto; }
+      h3 { margin-top: 28px; margin-bottom: 8px; }
+      #log {
+        background: #f6f6f6;
+        border: 1px solid #e0e0e0;
+        border-radius: 8px;
+        padding: 12px;
+        height: 240px;
+        overflow-y: auto;
+        font-family: ui-monospace, Menlo, Consolas, monospace;
+        font-size: 12.5px;
+        line-height: 1.5;
+      }
+      #log .user    { color: #1e7f3a; }
+      #log .avatar  { color: #1f4ed8; }
+      #log .system  { color: #888; }
+      #log .error   { color: #c92a2a; }
+    </style>
+  </head>
+  <body>
+    <h1>Conquest Avatar</h1>
+    <div class="sub">LiveAvatar (FULL Mode) &middot; Voiceflow brain &middot; sandbox</div>
+
+    <video id="avatar" autoplay playsinline></video>
+
+    <div class="controls">
+      <button id="start" class="primary">Start session</button>
+      <button id="stop" disabled>Stop</button>
+      <span id="status">idle</span>
+    </div>
+
+    <h3>Log</h3>
+    <div id="log"></div>
+
+    <script type="module">
+      import {
+        LiveAvatarSession,
+        SessionEvent,
+        AgentEventsEnum,
+      } from "https://esm.sh/@heygen/liveavatar-web-sdk@latest";
+
+      const $start  = document.getElementById("start");
+      const $stop   = document.getElementById("stop");
+      const $video  = document.getElementById("avatar");
+      const $log    = document.getElementById("log");
+      const $status = document.getElementById("status");
+
+      let session = null;
+      let voiceflowUserId = null;
+      let voiceflowSessionKey = null;
+
+      function log(msg, klass = "system") {
+        const time = new Date().toLocaleTimeString();
+        const div = document.createElement("div");
+        div.className = klass;
+        div.textContent = `[${time}] ${msg}`;
+        $log.appendChild(div);
+        $log.scrollTop = $log.scrollHeight;
+      }
+
+      function setStatus(s) { $status.textContent = s; }
+
+      // Streaming Voiceflow consumer. Reads SSE chunks from /api/chat and
+      // calls onChunk(text) for each text fragment the moment it arrives.
+      // The first chunk usually arrives ~400-800ms before the full response
+      // would have been ready -- the avatar starts speaking the first
+      // sentence while the rest is still being generated.
+      async function chatWithVoiceflowStreaming(text, onChunk) {
+        const r = await fetch("/api/chat", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream",
+          },
+          body: JSON.stringify({
+            voiceflow_session_key: voiceflowSessionKey,
+            text: text || "",
+          }),
+        });
+        if (!r.ok || !r.body) {
+          throw new Error(`chat failed: ${r.status} ${await r.text()}`);
+        }
+
+        const reader = r.body.getReader();
+        const decoder = new TextDecoder();
+        let buf = "";
+        let chunks = 0;
+
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          buf += decoder.decode(value, { stream: true });
+
+          let sep;
+          while ((sep = buf.indexOf("\n\n")) >= 0) {
+            const evBlock = buf.slice(0, sep);
+            buf = buf.slice(sep + 2);
+
+            const dataLine = evBlock
+              .split("\n")
+              .find((l) => l.startsWith("data: "));
+            if (!dataLine) continue;
+            const data = dataLine.slice(6);
+            if (data === "[DONE]") return chunks;
+
+            let parsed;
+            try { parsed = JSON.parse(data); } catch { continue; }
+            if (parsed.error) {
+              throw new Error(parsed.error);
+            }
+            if (parsed.text) {
+              chunks++;
+              onChunk(parsed.text);
+            }
+          }
+        }
+        return chunks;
+      }
+
+      async function startSession() {
+        $start.disabled = true;
+        setStatus("creating session...");
+        log("creating session...");
+
+        let tokenData;
+        try {
+          const r = await fetch("/api/create-session", { method: "POST" });
+          if (!r.ok) throw new Error(`${r.status} ${await r.text()}`);
+          tokenData = await r.json();
+        } catch (e) {
+          log(`create-session error: ${e.message}`, "error");
+          $start.disabled = false;
+          setStatus("error");
+          return;
+        }
+
+        voiceflowUserId = tokenData.voiceflow_user_id;
+        voiceflowSessionKey = tokenData.voiceflow_session_key;
+        if (!voiceflowSessionKey) {
+          log("create-session did not return a voiceflow_session_key", "error");
+          $start.disabled = false;
+          setStatus("error");
+          return;
+        }
+        log(`session minted (vf_user=${voiceflowUserId})`);
+
+        // voiceChat: true -> SDK will start the microphone automatically
+        // after start() succeeds.
+        session = new LiveAvatarSession(tokenData.session_token, {
+          voiceChat: true,
+        });
+
+        session.on(SessionEvent.SESSION_STREAM_READY, () => {
+          log("stream ready - attaching video");
+          session.attach($video);
+        });
+
+        session.on(SessionEvent.SESSION_DISCONNECTED, (reason) => {
+          log(`session disconnected (${reason})`);
+          // Cancel any pending turn so we don't call /api/chat after cleanup
+          // has nulled voiceflowUserId (race: user is talking, debounce fires
+          // after the session is already dead).
+          if (turnTimer) { clearTimeout(turnTimer); turnTimer = null; }
+          transcriptBuffer = "";
+          inflight++;  // invalidates any in-flight streaming call
+          cleanup();
+        });
+
+        // HeyGen's ASR fires USER_TRANSCRIPTION on every pause, not at end of
+        // utterance -- so a single sentence may arrive as multiple events.
+        // Buffer them, and only treat the buffer as a complete turn after
+        // TURN_DEBOUNCE_MS of silence.
+        // How long to wait after the last transcription chunk before treating
+        // the buffered text as a complete turn. Long pauses are fine -- the
+        // avatar only responds once the user is clearly done speaking.
+        const TURN_DEBOUNCE_MS = 1500;
+        let transcriptBuffer = "";
+        let turnTimer = null;
+        let inflight = 0;
+
+        const flushTurn = async () => {
+          turnTimer = null;
+          const final = transcriptBuffer.trim();
+          transcriptBuffer = "";
+          if (!final) return;
+          // Guard: don't fire chat after disconnect cleanup.
+          if (!session || !voiceflowSessionKey) return;
+          log(`you: ${final}`, "user");
+          const turnId = ++inflight;
+          setStatus("thinking...");
+
+          let chunkCount = 0;
+          try {
+            chunkCount = await chatWithVoiceflowStreaming(final, (chunk) => {
+              // If the user barged in while streaming, drop the rest.
+              if (turnId !== inflight) return;
+              log(`avatar: ${chunk}`, "avatar");
+              try {
+                session.repeat(chunk);
+              } catch (e) {
+                log(`repeat error: ${e.message}`, "error");
+              }
+            });
+          } catch (e) {
+            log(`voiceflow error: ${e.message}`, "error");
+            setStatus("listening");
+            return;
+          }
+          if (turnId !== inflight) {
+            log("(dropped stale reply -- user spoke again)", "system");
+            return;
+          }
+          if (chunkCount === 0) {
+            log("(no reply from voiceflow)", "system");
+            setStatus("listening");
+          }
+        };
+
+        session.on(AgentEventsEnum.USER_SPEAK_STARTED, () => {
+          // User started talking -- let them barge in over the avatar.
+          try { session.interrupt(); } catch (e) { /* not connected yet */ }
+          // Cancel any pending flush so we don't process mid-utterance.
+          if (turnTimer) { clearTimeout(turnTimer); turnTimer = null; }
+          // Bump turn id so any in-flight Voiceflow call gets dropped.
+          inflight++;
+          setStatus("listening (you're speaking)");
+        });
+
+        session.on(AgentEventsEnum.USER_SPEAK_ENDED, () => {
+          // Visual cue while we wait out the debounce.
+          if (transcriptBuffer) setStatus(`waiting ${(TURN_DEBOUNCE_MS/1000)|0}s for more...`);
+        });
+
+        session.on(AgentEventsEnum.USER_TRANSCRIPTION, (ev) => {
+          const text = (ev && ev.text) ? ev.text.trim() : "";
+          if (!text) return;
+          transcriptBuffer = transcriptBuffer ? transcriptBuffer + " " + text : text;
+          if (turnTimer) clearTimeout(turnTimer);
+          turnTimer = setTimeout(flushTurn, TURN_DEBOUNCE_MS);
+        });
+
+        session.on(AgentEventsEnum.AVATAR_SPEAK_ENDED, () => {
+          setStatus("listening");
+        });
+
+        session.on(AgentEventsEnum.AVATAR_SPEAK_STARTED, () => {
+          setStatus("speaking");
+        });
+
+        try {
+          setStatus("connecting...");
+          await session.start();
+        } catch (e) {
+          log(`session.start error: ${e.message}`, "error");
+          cleanup();
+          return;
+        }
+
+        $stop.disabled = false;
+        setStatus("listening");
+        log("session started -- speak into your mic");
+
+        // Fetch and speak the Voiceflow greeting (streaming).
+        try {
+          await chatWithVoiceflowStreaming("", (chunk) => {
+            log(`avatar (greeting): ${chunk}`, "avatar");
+            try { session.repeat(chunk); } catch (e) { /* ignore */ }
+          });
+        } catch (e) {
+          log(`greeting error: ${e.message}`, "error");
+        }
+      }
+
+      function cleanup() {
+        session = null;
+        voiceflowUserId = null;
+        voiceflowSessionKey = null;
+        $start.disabled = false;
+        $stop.disabled = true;
+        setStatus("idle");
+      }
+
+      async function stopSession() {
+        $stop.disabled = true;
+        if (session) {
+          try { await session.stop(); } catch (e) { /* ignore */ }
+        }
+        cleanup();
+      }
+
+      $start.addEventListener("click", startSession);
+      $stop.addEventListener("click", stopSession);
+
+      // SDK loaded marker
+      log("SDK loaded - click Start session to begin");
+    </script>
+  </body>
+</html>

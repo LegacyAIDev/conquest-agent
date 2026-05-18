@@ -1,0 +1,2 @@
+# Vercel serverless functions use stdlib only -- no third-party deps.
+# Listed here because Vercel's Python runtime expects this file to exist.
